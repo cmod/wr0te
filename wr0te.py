@@ -88,7 +88,12 @@ def read_config():
     for k, v in user.items():
         if k in RETIRED:
             continue
-        ok = k in SETTINGS and (v is None or isinstance(v, SETTINGS[k][1]))
+        ok = k in SETTINGS and (v is None or (isinstance(v, SETTINGS[k][1])
+                                              and not (SETTINGS[k][1] is int and isinstance(v, bool))))
+        if k == "day_start_hour" and ok and v is not None and not (0 <= v <= 23):
+            ok = False
+        if k == "daily_goal" and ok and v is not None and v < 0:
+            ok = False
         if k == "folders" and ok and v is not None:
             if not good_folders(v):
                 sys.exit("wr0te: %s: \"folders\" wants [{\"path\": \"folder\", \"name\": \"name\"}], with "
@@ -139,8 +144,8 @@ TYPING_WPM = 90              # fast burst typing speed; anything quicker is a pa
 SHINGLE = 8                  # tokens per fingerprint when checking "this text already existed"
 SAMPLE = 4                   # index 1 in N fingerprints, to keep the archive index small
 MOVED_MIN = 12               # matched runs shorter than this are coincidence, not moved text
-RULES_VERSION = 3            # bump when classify() logic changes, so cached results are redone
-INDEX_VERSION = 2            # bump when what goes into the fingerprint index changes
+RULES_VERSION = 4            # bump when classify() logic changes, so cached results are redone
+INDEX_VERSION = 3            # bump when what goes into the fingerprint index changes
 
 LABEL = "com.wr0te.scan"
 APP = os.path.expanduser("~/Applications/wr0te.app")
@@ -154,7 +159,7 @@ HASH_RE = re.compile(r"[0-9a-f]{40}")
 
 # ------------------------------------------------------------------ basics ---
 
-CJK = "぀-ヿ㐀-䶿一-鿿豈-﫿가-힯"
+CJK = "々぀-ヿ㐀-䶿一-鿿豈-﫿가-힯"
 TOKEN_RE = re.compile(r"[%s]|[^\s　-〿！-｠%s]+" % (CJK, CJK))
 CJK_RE = re.compile(r"[%s]" % CJK)
 
@@ -167,6 +172,12 @@ def tokens(text):
 def split_counts(toks):
     k = sum(1 for t in toks if len(t) == 1 and CJK_RE.match(t))
     return len(toks) - k, k
+
+
+def typing_units(toks):
+    """Effective words for the typing-speed ceiling: CJK characters type roughly twice as fast as words."""
+    w, k = split_counts(toks)
+    return w + k * 0.5
 
 
 def decode(data):
@@ -263,7 +274,41 @@ def watched_folders():
     return [(name + "/" if name else "", path) for name, path in FOLDERS]
 
 
+class _RunLock:
+    """Serialize scan/report runs across launchd, menu bar, and CLI (re-entrant within one process)."""
+    depth = 0
+    fd = None
+
+    def __enter__(self):
+        if _RunLock.depth == 0:
+            import fcntl
+            os.makedirs(LOCAL, exist_ok=True)
+            fd = os.open(os.path.join(LOCAL, "lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except BaseException:
+                os.close(fd)
+                raise
+            _RunLock.fd = fd
+        _RunLock.depth += 1
+
+    def __exit__(self, *exc):
+        _RunLock.depth -= 1
+        if _RunLock.depth == 0 and _RunLock.fd is not None:
+            import fcntl
+            fd, _RunLock.fd = _RunLock.fd, None
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
 def scan(quiet=False):
+    with _RunLock():
+        return _scan(quiet=quiet)
+
+
+def _scan(quiet=False):
     machine = machine_name()
     state_file = os.path.join(LOCAL, "state.json")
     state = load_json(state_file, None) or {"files": {}}
@@ -640,9 +685,13 @@ def typing_window(prev, obs):
     return max(best, 0)
 
 
+def result_key(prev, ev, kind):
+    return "%s|%s|%s>%s@%s" % (ev.get("p", ""), kind, prev["h"] if prev else "", ev["h"], ev["m"])
+
+
 def classify(archive, prev, ev, obs, kind):
     """Split one version-to-version change into written / moved / pasted / removed."""
-    key = "%s>%s" % (prev["h"] if prev else "", ev["h"])
+    key = result_key(prev, ev, kind)
     a = read_snapshot(prev["h"]) if prev else ""
     b = read_snapshot(ev["h"])
     if a is None or b is None:
@@ -663,17 +712,17 @@ def classify(archive, prev, ev, obs, kind):
         for moved, s, e in runs(cov):
             if moved:
                 r["mv"] += e - s
-            elif e - s > allowance:
+            elif typing_units(chunk[s:e]) > allowance:
                 r["pa"] += e - s   # one unbroken block, faster than anyone types
             else:
                 typed.append(chunk[s:e])
     # Separate blocks can't add up to more than could be typed either; the biggest are the pastes.
-    typed.sort(key=len)
-    total = sum(map(len, typed))
+    typed.sort(key=typing_units)
+    total = sum(typing_units(toks) for toks in typed)
     while total > allowance:
         big = typed.pop()
         r["pa"] += len(big)
-        total -= len(big)
+        total -= typing_units(big)
     for toks in typed:
         w, k = split_counts(toks)
         r["aw"] += w
@@ -722,8 +771,8 @@ def build_changes(evs):
                 fm, fp = first_seen[ev["h"]]
                 if ev.get("base") and not any(e is not ev and e["e"] == "v" and e["m"] < ev["m"] for e in lst):
                     kind = "baseline"
-                elif fp != path and fm <= ev["m"]:
-                    kind = "copy"  # moved, renamed or duplicated from an existing file
+                elif (fp != path and fm <= ev["m"]) or fm < ev["m"]:
+                    kind = "copy"  # moved, renamed, duplicated, or restored from an existing file
                 else:
                     kind = "new"
             cur = [prev, ev, [ev], kind]
@@ -737,7 +786,7 @@ def build_changes(evs):
     zero = {"aw": 0, "ak": 0, "rw": 0, "rk": 0, "mv": 0, "pa": 0}
     try:
         for prev, ev, obs, kind in steps:
-            key = "%s>%s" % (prev["h"] if prev else "", ev["h"])
+            key = result_key(prev, ev, kind)
             if kind == "copy":
                 r = zero  # identical text already indexed under its original path
             elif key in archive.results:
@@ -779,14 +828,18 @@ def project_labels(projects):
 
 def dont_count(path):
     """Is this file inside a folder whose writing doesn't count? A rule without a slash matches any
-    folder's name, at any depth; one with a slash matches a folder's whole path. Case doesn't matter."""
-    dirs = path.lower().split("/")[:-1]
+    folder's name, at any depth; one with a slash matches a folder's path (raw or as shown). Case doesn't matter."""
+    candidates = [path.lower().split("/")[:-1]]
+    s = shown(path)
+    if s != path:
+        candidates.append(s.lower().split("/")[:-1])
     for rule in DONT_COUNT:
         rule = rule.lower().strip("/")
         if "/" in rule:
-            if any(fnmatch.fnmatchcase("/".join(dirs[:i]), rule) for i in range(1, len(dirs) + 1)):
+            if any(fnmatch.fnmatchcase("/".join(dirs[:i]), rule)
+                   for dirs in candidates for i in range(1, len(dirs) + 1)):
                 return True
-        elif any(fnmatch.fnmatchcase(d, rule) for d in dirs):
+        elif any(fnmatch.fnmatchcase(d, rule) for d in candidates[0]):
             return True
     return False
 
@@ -844,7 +897,7 @@ def cmd_today(ndays=7):
     for i in range(ndays - 1, -1, -1):
         d = today - dt.timedelta(days=i)
         x = days.get(d)
-        if not x:
+        if not x or not (x["added"] or x["removed"] or x["files"]):
             print("%-12s %8s" % (d.strftime("%a %m-%d"), "·"))
             continue
         print("%-12s %8s %8s %6d  %s" % (d.strftime("%a %m-%d"), "{:,}".format(x["added"]),
@@ -993,7 +1046,7 @@ def svg_daily(days, today, n=90):
         y = y0 - v * scale
         out.append('<line x1="%d" x2="%d" y1="%.1f" y2="%.1f" class="grid"/>' % (L, W - R, y, y))
         out.append('<text x="%d" y="%.1f" class="tick" text-anchor="end">%s</text>' % (L - 8, y + 4, fmt_tick(v)))
-    if rmax:
+    if rmax and floor * scale >= 12:
         out.append('<text x="%d" y="%.1f" class="tick" text-anchor="end">−%s</text>'
                    % (L - 8, y0 + floor * scale, fmt_tick(int(floor))))
     for i, d in enumerate(seq):
@@ -1087,8 +1140,10 @@ def svg_hbars(rows, label):
         w = (W - L - 80) * v / mx
         out.append('<text x="%d" y="%d" class="lab" text-anchor="end">%s</text>' % (L - 12, y + 15, esc(short)))
         if w >= 1:
+            r = min(4.0, w)
             out.append('<path d="M%d,%d H%.1f Q%.1f,%d %.1f,%d V%d Q%.1f,%d %.1f,%d H%d Z" class="s1"/>'
-                       % (L, y + 3, L + w - 4, L + w, y + 3, L + w, y + 7, y + 15, L + w, y + 19, L + w - 4, y + 19, L))
+                       % (L, y + 3, L + w - r, L + w, y + 3, L + w, y + 3 + r, y + 19 - r,
+                          L + w, y + 19, L + w - r, y + 19, L))
         out.append('<text x="%.1f" y="%d" class="val">%s</text>' % (L + w + 8, y + 15, "{:,}".format(v)))
         out.append('<rect x="0" y="%d" width="%d" height="%d" class="hit" data-tip="%s"/>' % (y - 2, W, rh, esc(tip)))
     out.append("</svg>")
@@ -1143,8 +1198,9 @@ def sessions(changes, gap=1800):
     out, cur = [], {}
     for c in changes:  # in time order
         if c["kind"] == "copy":
-            out.append({"path": c["path"], "start": c["m"], "end": c["m"], "w": 0, "r": 0, "mv": 0, "pa": 0,
-                        "note": "copied from another file"})
+            if not dont_count(c["path"]) and c["w"] + c["k"] > 0:
+                out.append({"path": c["path"], "start": c["m"], "end": c["m"], "w": 0, "r": 0, "mv": 0, "pa": 0,
+                            "note": "copied from another file"})
             continue
         if not counted(c) or not (written(c) or removed(c) or c["mv"] or c["pa"]):
             continue
@@ -1312,6 +1368,16 @@ def history_size():
 
 
 def cmd_report(open_it=False, quiet=False):
+    with _RunLock():
+        out, days = _build_report()
+    if not quiet:
+        print(out)
+    if open_it:
+        subprocess.call(["/usr/bin/open", out])
+    return days
+
+
+def _build_report():
     changes = build_changes(load_events())
     pending = os.path.join(LOCAL, "report-pending")  # some versions couldn't be read yet
     if any(c.get("pending") for c in changes):
@@ -1434,7 +1500,7 @@ def cmd_report(open_it=False, quiet=False):
 
     # ---- year
     # A year, or since tracking began when that's sooner (at least 30 days, so a new install isn't a sliver).
-    first = min(days) if days else today
+    first = min((d for d, x in days.items() if x["added"] or x["removed"]), default=today)
     span = min(365, max(30, (today - first).days + 1))
     title = "The last year" if span == 365 else "Since %s" % first.strftime("%b %-d, %Y")
     h.append('<section class="block" id="year"><h2>%s</h2><p class="sub">Words written each day, with the '
@@ -1509,23 +1575,23 @@ def cmd_report(open_it=False, quiet=False):
     out = os.path.join(LOCAL, "report.html")
     write_atomic(out, "\n".join(h).encode())
     import csv
-    with open(os.path.join(LOCAL, "daily.csv"), "w", newline="") as f:
-        wr = csv.writer(f)
-        wr.writerow(["day", "written", "removed", "cjk_written", "moved", "pasted", "files", "active_minutes"])
-        for d in sorted(days):
-            x = days[d]
-            wr.writerow([d.isoformat(), x["added"], x["removed"], x["cjk"], x["moved"], x["pasted"], len(x["files"]),
-                         active(x)])
+    import io
+    buf = io.StringIO()
+    wr = csv.writer(buf)
+    wr.writerow(["day", "written", "removed", "cjk_written", "moved", "pasted", "files", "active_minutes"])
+    for d in sorted(days):
+        x = days[d]
+        if not (x["added"] or x["removed"] or x["moved"] or x["pasted"]):
+            continue
+        wr.writerow([d.isoformat(), x["added"], x["removed"], x["cjk"], x["moved"], x["pasted"], len(x["files"]),
+                     active(x)])
+    write_atomic(os.path.join(LOCAL, "daily.csv"), buf.getvalue().encode())
     write_atomic(os.path.join(LOCAL, "today.json"), json.dumps({  # what the menu bar shows
         "day": today.isoformat(), "day_start_hour": DAY_START_HOUR, "written": t["added"],
         "removed": t["removed"], "files": len(t["files"]), "active_minutes": active(t),
         "streak": streak(days, today), "days_30": days_30, "goal": DAILY_GOAL, "updated": now,
         "history": history_size()}).encode())
-    if not quiet:
-        print(out)
-    if open_it:
-        subprocess.call(["/usr/bin/open", out])
-    return days
+    return out, days
 
 
 # ----------------------------------------------------------------- launchd ---
@@ -1576,7 +1642,8 @@ def build_app(script):
     src = os.path.join(os.path.dirname(script), "launcher.c")
     with open(src, "rb") as f:
         build_id = hashlib.sha256(f.read() + script.encode()).hexdigest()
-    return build_bundle(APP, "com.wr0te.agent", ["/usr/bin/clang", "-O2", "-DSCRIPT=%s" % json.dumps(script),
+    return build_bundle(APP, "com.wr0te.agent", ["/usr/bin/clang", "-O2",
+                                                 "-DSCRIPT=%s" % json.dumps(script, ensure_ascii=False),
                                                  "-framework", "CoreServices", src],
                         build_id, "LSBackgroundOnly")
 
@@ -1629,8 +1696,16 @@ def cmd_install(folder=None):
         if not os.path.isdir(folder):
             sys.exit("wr0te: %s is not a folder" % folder)
         cfg = load_json(CONFIG, {})  # already checked by read_config()
+        # Pin data where it already lives, so changing folders doesn't strand existing history.
+        if not cfg.get("data") and not os.environ.get("WR0TE_DATA"):
+            old_folders, old_data = resolve_paths(read_config())
+            if old_folders and old_data:
+                cfg["data"] = tilde(old_data)
         if "folders" in cfg:  # it becomes the folder without a name
-            cfg["folders"] = [{"path": tilde(folder)}] + [f for f in cfg["folders"] if f.get("name")]
+            cfg["folders"] = [{"path": tilde(folder)}] + [
+                f for f in cfg["folders"]
+                if f.get("name") and os.path.abspath(os.path.expanduser(f["path"])) != folder
+            ]
         else:
             cfg["root"] = tilde(folder)
         write_atomic(CONFIG, (json.dumps(cfg, indent=2, ensure_ascii=False) + "\n").encode())
@@ -1711,6 +1786,32 @@ def touch(path, t):
     os.utime(path, (t, t))
 
 
+def canonical_path(path):
+    """On-disk path with exact letter case and Unicode form, matching what FSEvents emits."""
+    path = os.path.realpath(path)
+    if sys.platform != "darwin":
+        return path
+    import fcntl
+    tail, cur = [], path
+    while True:
+        try:
+            fd = os.open(cur, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        except OSError:
+            parent, name = os.path.split(cur)
+            if parent == cur:
+                return path
+            tail.append(name)
+            cur = parent
+            continue
+        try:
+            real = fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024).split(b"\0", 1)[0].decode("utf-8", "surrogateescape")
+        except OSError:
+            return path
+        finally:
+            os.close(fd)
+        return os.path.join(real, *reversed(tail)) if tail else real
+
+
 def write_watch(retry_soon):
     """Tell the launcher (launcher.c) what to watch, so it can skip runs with nothing to do: text
     files in these folders, any other Mac's log, and when to run regardless (a new writing day,
@@ -1719,35 +1820,39 @@ def write_watch(retry_soon):
     next_day = dt.datetime.combine(writing_day(now) + dt.timedelta(days=1), dt.time(DAY_START_HOUR))
     due = 0 if retry_soon else min(int(next_day.timestamp()), int(now) + 3 * 3600)
     lines = ["due %d" % due] + ["ext %s" % e for e in sorted(TEXT_EXT)]
-    lines += ["folder %s" % os.path.realpath(f) for _, f in FOLDERS]
-    logs = os.path.realpath(os.path.join(DATA, "logs"))
-    lines += ["any %s" % logs, "ignore %s" % os.path.join(logs, machine_name())]
+    lines += ["bundle %s" % b for b in sorted(BUNDLE_EXT)]
+    lines += ["folder %s" % canonical_path(f) for _, f in FOLDERS]
+    logs = canonical_path(os.path.join(DATA, "logs"))
+    lines += ["any %s" % logs, "ignore %s" % canonical_path(os.path.join(logs, machine_name()))]
     write_atomic(os.path.join(LOCAL, "watch"), ("\n".join(lines) + "\n").encode())
 
 
 def cmd_auto():
     """What launchd runs: scan, and refresh the local report if anything changed."""
     retry_soon = True
-    try:
-        n = scan(quiet=True)
-        report = os.path.join(LOCAL, "report.html")
-        stale = not os.path.exists(report) or writing_day(os.path.getmtime(report)) != writing_day(time.time())
+    with _RunLock():
         try:
-            os.remove(os.path.join(LOCAL, "report-request"))  # left by the menu bar's Open Report
-            requested = True
-        except FileNotFoundError:
-            requested = False
-        waiting = os.path.exists(os.path.join(LOCAL, "report-pending"))
-        if n or stale or requested or waiting or newer_logs_than(report):
-            check_goal(cmd_report(quiet=True))
-        retry_soon = os.path.exists(os.path.join(LOCAL, "report-pending"))
-    except LogUnavailable as e:  # the report is left as it was and retried next run
-        log_line("waiting for log to sync: %s" % e)
-    except Exception as e:  # keep the agent alive; the log has the reason
-        log_line("error: %r" % (e,))
-        raise
-    finally:
-        write_watch(retry_soon)
+            n = scan(quiet=True)
+            report = os.path.join(LOCAL, "report.html")
+            stale = (not os.path.exists(report)
+                     or writing_day(os.path.getmtime(report)) != writing_day(time.time())
+                     or (os.path.exists(CONFIG) and os.path.getmtime(CONFIG) > os.path.getmtime(report)))
+            try:
+                os.remove(os.path.join(LOCAL, "report-request"))  # left by the menu bar's Open Report
+                requested = True
+            except FileNotFoundError:
+                requested = False
+            waiting = os.path.exists(os.path.join(LOCAL, "report-pending"))
+            if n or stale or requested or waiting or newer_logs_than(report):
+                check_goal(cmd_report(quiet=True))
+            retry_soon = os.path.exists(os.path.join(LOCAL, "report-pending"))
+        except LogUnavailable as e:  # the report is left as it was and retried next run
+            log_line("waiting for log to sync: %s" % e)
+        except Exception as e:  # keep the agent alive; the log has the reason
+            log_line("error: %r" % (e,))
+            raise
+        finally:
+            write_watch(retry_soon)
 
 
 def idle_seconds():
@@ -1777,7 +1882,7 @@ def notify(title, message):
 
 
 def goal_notification(n):
-    goal = "%gk" % (DAILY_GOAL / 1000) if DAILY_GOAL % 100 == 0 else "{:,}".format(DAILY_GOAL)
+    goal = "%gk" % (DAILY_GOAL / 1000) if DAILY_GOAL >= 1000 and DAILY_GOAL % 100 == 0 else "{:,}".format(DAILY_GOAL)
     notify("Congrats! %s hit!!!" % goal, "{:,} words today.".format(n))
 
 
@@ -1835,7 +1940,14 @@ def main(argv):
     elif cmd == "auto":
         cmd_auto()
     elif cmd == "today":
-        cmd_today(int(argv[2]) if len(argv) > 2 else 7)
+        try:
+            ndays = int(argv[2]) if len(argv) > 2 else 7
+            if ndays < 1:
+                raise ValueError
+        except ValueError:
+            print("usage: wr0te.py today [DAYS]", file=sys.stderr)
+            return 1
+        cmd_today(ndays)
     elif cmd == "report":
         cmd_report(open_it="--open" in argv)
     elif cmd == "open":

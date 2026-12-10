@@ -34,6 +34,7 @@ typedef struct {
     char any[MAX_RULES][MAX_PATH_LEN]; int nany;        // anything here counts (other Macs' logs)
     char ignore[MAX_RULES][MAX_PATH_LEN]; int nignore;  // nothing here counts (this Mac's own log)
     char ext[MAX_RULES][16]; int next;
+    char bundle[MAX_RULES][16]; int nbundle;            // opaque package folders (.textbundle, .scriv, ...)
     long long due;                                      // run regardless from this time on
     int changed;
     dispatch_semaphore_t done;
@@ -50,6 +51,22 @@ static int under(const char *path, const char *root) {
     return strncmp(path, root, n) == 0 && (path[n] == '/' || path[n] == '\0');
 }
 
+static int in_bundle(Watch *w, const char *rel) {
+    for (const char *p = rel; *p == '/'; ) {
+        const char *seg = p + 1;
+        const char *end = strchr(seg, '/');
+        size_t len = end ? (size_t)(end - seg) : strlen(seg);
+        for (int k = 0; k < w->nbundle; k++) {
+            size_t blen = strlen(w->bundle[k]);
+            if (len > blen && strncasecmp(seg + len - blen, w->bundle[k], blen) == 0)
+                return 1;
+        }
+        if (!end) break;
+        p = end;
+    }
+    return 0;
+}
+
 static int counts(Watch *w, const char *path, FSEventStreamEventFlags flags) {
     for (int i = 0; i < w->nignore; i++)
         if (under(path, w->ignore[i])) return 0;
@@ -57,7 +74,8 @@ static int counts(Watch *w, const char *path, FSEventStreamEventFlags flags) {
         if (under(path, w->any[i])) return 1;
     for (int i = 0; i < w->nfolder; i++) {
         if (!under(path, w->folder[i])) continue;
-        if (strstr(path + strlen(w->folder[i]), "/.")) return 0;  // hidden, like the scan
+        const char *rel = path + strlen(w->folder[i]);
+        if (strstr(rel, "/.") || in_bundle(w, rel)) return 0;  // hidden or inside an opaque package
         if (flags & kFSEventStreamEventFlagItemIsDir) return 1;   // a folder moved or removed
         const char *dot = strrchr(path, '.');
         if (!dot || strchr(dot, '/')) return 0;
@@ -70,6 +88,7 @@ static int counts(Watch *w, const char *path, FSEventStreamEventFlags flags) {
 
 static void on_events(ConstFSEventStreamRef s, void *info, size_t n, void *paths,
                       const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]) {
+    (void)s; (void)ids;
     Watch *w = info;
     char **p = paths;
     const FSEventStreamEventFlags lost = kFSEventStreamEventFlagMustScanSubDirs |
@@ -101,6 +120,7 @@ static int read_watch(Watch *w) {
         else if (!strcmp(line, "any") && w->nany < MAX_RULES) strlcpy(w->any[w->nany++], v, MAX_PATH_LEN);
         else if (!strcmp(line, "ignore") && w->nignore < MAX_RULES) strlcpy(w->ignore[w->nignore++], v, MAX_PATH_LEN);
         else if (!strcmp(line, "ext") && w->next < MAX_RULES) strlcpy(w->ext[w->next++], v, 16);
+        else if (!strcmp(line, "bundle") && w->nbundle < MAX_RULES) strlcpy(w->bundle[w->nbundle++], v, 16);
     }
     fclose(f);
     return w->nfolder > 0;
@@ -203,7 +223,7 @@ int main(void) {
     if (mtime_of("report-request") < 0                      // the menu bar didn't ask for a run
         && mtime_of("config.json") <= watch_time            // settings unchanged since the watch list
         && read_watch(&w) && time(NULL) < w.due              // nothing scheduled, like a new day
-        && read_id(&since) && nothing_changed(&w, since)) {
+        && read_id(&since) && since <= now_id && nothing_changed(&w, since)) {
         // Counts as having looked: wr0te.py would have found every file as it was.
         char looked[MAX_PATH_LEN];
         local_path(looked, "looked");

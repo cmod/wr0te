@@ -339,6 +339,7 @@ final class Bar: NSObject, NSMenuDelegate, UNUserNotificationCenterDelegate {
 
     /// Ask wr0te.app for a scan and a fresh report and today.json, then run `done`.
     func rebuild(then done: @escaping () -> Void = {}) {
+        guard !building else { return }
         building = true
         refresh()
         // wr0te.app takes no arguments; this file tells its run to rebuild the report.
@@ -348,8 +349,10 @@ final class Bar: NSObject, NSMenuDelegate, UNUserNotificationCenterDelegate {
             let open = Process()
             open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
             open.arguments = ["-W", "-g", "-a", launcher.path]  // wait for the scan to finish
-            try? open.run()
-            open.waitUntilExit()
+            do {
+                try open.run()
+                open.waitUntilExit()
+            } catch {}
             DispatchQueue.main.async {
                 self.building = false
                 self.refresh()
@@ -396,12 +399,14 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     let dontCount = NSTokenField()
     let goalField = NSTextField()
     let dayStart = NSPopUpButton()
+    let initialDayStart: Int
     var historyPath: String?
     let streakBox = NSButton(checkboxWithTitle: "Show streak and days written", target: nil, action: nil)
 
     init(config: [String: Any], saved: @escaping () -> Void) {
         self.config = config
         self.saved = saved
+        self.initialDayStart = config["day_start_hour"] as? Int ?? 4
         folders = SettingsWindow.folders(in: config)
         super.init()
         window.title = "wr0te Settings"
@@ -552,12 +557,12 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         window.setContentSize(content.fittingSize)
     }
 
-    func pickFolders(multiple: Bool) -> [URL] {
+    func pickFolders(multiple: Bool, prompt: String = "Watch") -> [URL] {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = multiple
-        panel.prompt = "Watch"
+        panel.prompt = prompt
         return panel.runModal() == .OK ? panel.urls : []
     }
 
@@ -568,7 +573,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
 
     /// A folder inside one of the watched ones, added as its path the way reports show it.
     @objc func addDontCountFolder() {
-        guard let url = pickFolders(multiple: false).first else { return }
+        guard let url = pickFolders(multiple: false, prompt: "Choose").first else { return }
         let picked = url.resolvingSymlinksInPath().path
         for f in folders {
             let base = URL(fileURLWithPath: expand(f.path)).resolvingSymlinksInPath().path
@@ -653,7 +658,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         c.removeValue(forKey: "root")
         c.removeValue(forKey: "also_watch")
         c["daily_goal"] = goalField.integerValue
-        c["day_start_hour"] = dayStart.indexOfSelectedItem
+        if initialDayStart < 12 || dayStart.indexOfSelectedItem != 11 {
+            c["day_start_hour"] = dayStart.indexOfSelectedItem
+        }
         c["show_streak"] = streakBox.state == .on
         do {
             let data = try JSONSerialization.data(withJSONObject: c,
