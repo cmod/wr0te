@@ -668,10 +668,38 @@ class Settings(Case):
 
 class SyncedData(Case):
     def test_rejects_malformed_events(self):
-        good = {"e": "v", "p": "a.md", "h": "0" * 40, "m": 1.0, "s": 1, "w": 3, "k": 0}
+        good = {"e": "v", "p": "a.md", "h": "0" * 40, "m": 1.0, "s": 1, "w": 3, "k": 0, "tz": 540}
         self.assertTrue(w.valid_event(good))
-        for change in ({"h": "../../etc"}, {"w": -1}, {"m": float("nan")}, {"e": "x"}, {"p": ""}, {"k": True}):
+        for change in ({"h": "../../etc"}, {"w": -1}, {"m": float("nan")}, {"e": "x"}, {"p": ""}, {"k": True},
+                       {"tz": True}, {"tz": 900}, {"tz": -900}, {"tz": "JST"}, {"tz": 540.5}):
             self.assertFalse(w.valid_event(dict(good, **change)), change)
+
+    def test_recorded_timezone_preserves_day_and_hour(self):
+        import datetime as dt
+        # 2026-06-15 01:00 UTC is 10:00 on Jun 15 in Tokyo (+540) and 21:00 on Jun 14 in New York (-240).
+        ts = dt.datetime(2026, 6, 15, 1, 0, tzinfo=dt.timezone.utc).timestamp()
+        self.assertEqual(w.writing_day(ts, 540), dt.date(2026, 6, 15))
+        self.assertEqual(w.writing_day(ts, -240), dt.date(2026, 6, 14))
+
+        tokyo = {"path": "a.md", "m": ts, "kind": "edit", "by": "mac", "w": 50, "k": 0, "tz": 540,
+                 "aw": 50, "ak": 0, "rw": 0, "rk": 0, "mv": 0, "pa": 0}
+        ny = dict(tokyo, path="b.md", tz=-240, aw=30)
+        days = w.daily([tokyo, ny])
+        self.assertEqual(days[dt.date(2026, 6, 15)]["added"], 50)
+        self.assertEqual(days[dt.date(2026, 6, 14)]["added"], 30)
+
+        hours = dict(w.hour_totals([tokyo, ny], dt.date(2026, 6, 20), n=30))
+        self.assertEqual(hours[10], 50)
+        self.assertEqual(hours[21], 30)
+
+        sess = w.sessions([tokyo, ny])
+        self.assertEqual([s["tz"] for s in sess], [540, -240])
+
+        with open(os.path.join(self.root, "tz.md"), "w") as f:
+            f.write("hello world\n")
+        w.scan(quiet=True)
+        ev = w.load_events()[-1]
+        self.assertEqual(ev["tz"], w.local_tz(ev["m"]))
 
 
 if __name__ == "__main__":

@@ -250,8 +250,20 @@ def load_json(path, default):
         return default
 
 
-def writing_day(ts):
-    return (dt.datetime.fromtimestamp(ts) - dt.timedelta(hours=DAY_START_HOUR)).date()
+def local_tz(ts):
+    """Local UTC offset in minutes at timestamp ts (e.g. 540 for JST, -300 for EST)."""
+    return round(dt.datetime.fromtimestamp(ts).astimezone().utcoffset().total_seconds() / 60)
+
+
+def local_dt(ts, tz=None):
+    """Timestamp as a datetime in its recorded UTC offset (minutes), or this Mac's local zone."""
+    if tz is None:
+        return dt.datetime.fromtimestamp(ts)
+    return dt.datetime.fromtimestamp(ts, dt.timezone(dt.timedelta(minutes=tz)))
+
+
+def writing_day(ts, tz=None):
+    return (local_dt(ts, tz) - dt.timedelta(hours=DAY_START_HOUR)).date()
 
 
 # -------------------------------------------------------------------- scan ---
@@ -397,7 +409,7 @@ def _scan(quiet=False):
             write_atomic(snapshot_path(h), gzip.compress(data, mtime=0))
         w, k = split_counts(tokens(decode(data)))
         ev = {"e": "v", "p": rel, "h": h, "m": round(st.st_mtime, 3), "w": w, "k": k,
-              "s": round(now), "by": machine}
+              "s": round(now), "by": machine, "tz": local_tz(st.st_mtime)}
         if prefix in fresh or (new_ext and rel.lower().endswith(new_ext)):
             ev["base"] = 1
         elif last_scan:
@@ -412,7 +424,8 @@ def _scan(quiet=False):
     else:
         state.pop("missing_since", None)
         for rel in gone:
-            events.append({"e": "d", "p": rel, "m": round(now, 3), "s": round(now), "by": machine})
+            events.append({"e": "d", "p": rel, "m": round(now, 3), "s": round(now), "by": machine,
+                           "tz": local_tz(now)})
             del files[rel]
 
     if events:
@@ -496,6 +509,8 @@ def valid_event(ev):
     if not (_num(ev.get("m"), 0, 4e9) and _num(ev.get("s"), 0, 4e9)):
         return False
     if "ps" in ev and not _num(ev["ps"], 0, 4e9):
+        return False
+    if "tz" in ev and not (isinstance(ev["tz"], int) and not isinstance(ev["tz"], bool) and -720 <= ev["tz"] <= 840):
         return False
     if ev["e"] == "v":
         if not isinstance(ev.get("h"), str) or not HASH_RE.fullmatch(ev["h"]):
@@ -798,7 +813,7 @@ def build_changes(evs):
             if kind in ("new", "edit") and dont_count(ev["p"]):
                 kind = "notes"  # still classified and indexed above, so text moved out of it is known
             c = {"path": ev["p"], "m": ev["m"], "kind": kind, "by": ev.get("by", "?"),
-                 "w": ev["w"], "k": ev["k"]}
+                 "w": ev["w"], "k": ev["k"], "tz": ev.get("tz")}
             c.update(r)
             changes.append(c)
     finally:
@@ -860,11 +875,12 @@ def daily(changes):
     days = defaultdict(lambda: {"added": 0, "removed": 0, "words": 0, "cjk": 0, "moved": 0, "pasted": 0,
                                 "notes": 0, "files": set(), "slots": set()})
     for c in changes:
+        day = writing_day(c["m"], c.get("tz"))
         if c["kind"] == "notes":
-            days[writing_day(c["m"])]["notes"] += c["aw"] + c["ak"]
+            days[day]["notes"] += c["aw"] + c["ak"]
         if not counted(c):
             continue
-        d = days[writing_day(c["m"])]
+        d = days[day]
         d["added"] += written(c)
         d["removed"] += removed(c)
         d["words"] += c["aw"]
@@ -905,7 +921,7 @@ def cmd_today(ndays=7):
                                          fmt_minutes(len(x["slots"]) * SCAN_INTERVAL // 60)))
     if SHOW_STREAK:
         print("streak: %d days" % streak(days, today))
-    todays = [c for c in changes if writing_day(c["m"]) == today and written(c) + removed(c)]
+    todays = [c for c in changes if writing_day(c["m"], c.get("tz")) == today and written(c) + removed(c)]
     if todays:
         print("\ntoday:")
         per = defaultdict(lambda: [0, 0])
@@ -1155,8 +1171,8 @@ def hour_totals(changes, today, n=90):
     since = today - dt.timedelta(days=n)
     hours = [0] * 24
     for c in changes:
-        if writing_day(c["m"]) > since:
-            hours[dt.datetime.fromtimestamp(c["m"]).hour] += written(c)
+        if writing_day(c["m"], c.get("tz")) > since:
+            hours[local_dt(c["m"], c.get("tz")).hour] += written(c)
     return [((DAY_START_HOUR + i) % 24, hours[(DAY_START_HOUR + i) % 24]) for i in range(24)]
 
 
@@ -1199,15 +1215,15 @@ def sessions(changes, gap=1800):
     for c in changes:  # in time order
         if c["kind"] == "copy":
             if not dont_count(c["path"]) and c["w"] + c["k"] > 0:
-                out.append({"path": c["path"], "start": c["m"], "end": c["m"], "w": 0, "r": 0, "mv": 0, "pa": 0,
-                            "note": "copied from another file"})
+                out.append({"path": c["path"], "start": c["m"], "end": c["m"], "tz": c.get("tz"),
+                            "w": 0, "r": 0, "mv": 0, "pa": 0, "note": "copied from another file"})
             continue
         if not counted(c) or not (written(c) or removed(c) or c["mv"] or c["pa"]):
             continue
         s = cur.get(c["path"])
         if not s or c["m"] - s["end"] > gap:
-            s = cur[c["path"]] = {"path": c["path"], "start": c["m"], "end": c["m"], "w": 0, "r": 0, "mv": 0,
-                                  "pa": 0, "note": "new file" if c["kind"] == "new" else ""}
+            s = cur[c["path"]] = {"path": c["path"], "start": c["m"], "end": c["m"], "tz": c.get("tz"),
+                                  "w": 0, "r": 0, "mv": 0, "pa": 0, "note": "new file" if c["kind"] == "new" else ""}
             out.append(s)
         s["end"] = c["m"]
         s["w"] += written(c)
@@ -1400,14 +1416,17 @@ def _build_report():
 
     # projects & files, last 30 days
     lo = today - dt.timedelta(days=29)
-    proj, fil = defaultdict(lambda: [0, 0, set()]), defaultdict(lambda: [0, 0, 0, 0])
+    proj, fil = defaultdict(lambda: [0, 0, set()]), defaultdict(lambda: [0, 0, 0, 0, None])
     for c in changes:
-        if writing_day(c["m"]) < lo or c["kind"] not in ("new", "edit"):
+        if writing_day(c["m"], c.get("tz")) < lo or c["kind"] not in ("new", "edit"):
             continue
         p = proj[project_of(c["path"])]
         p[0] += written(c); p[1] += removed(c); p[2].add(c["path"])
         f = fil[c["path"]]
-        f[0] += written(c); f[1] += removed(c); f[2] = max(f[2], c["m"]); f[3] = c["w"] + c["k"]
+        f[0] += written(c); f[1] += removed(c)
+        if c["m"] >= f[2]:
+            f[2], f[4] = c["m"], c.get("tz")
+        f[3] = c["w"] + c["k"]
     prow = [kv for kv in sorted(proj.items(), key=lambda kv: -kv[1][0]) if kv[1][0]][:12]
     labels = project_labels([k for k, _ in prow])
     prow = [(labels[k], v[0], "%s\n%s written · {:,} removed\n%s, last 30 days".format(v[1])
@@ -1417,7 +1436,7 @@ def _build_report():
     # what was worked on today, biggest first
     per = defaultdict(int)
     for c in changes:
-        if writing_day(c["m"]) == today and written(c):
+        if writing_day(c["m"], c.get("tz")) == today and written(c):
             per[c["path"]] += written(c)
     pieces = [os.path.splitext(os.path.basename(p))[0] for p, _ in sorted(per.items(), key=lambda kv: -kv[1])]
 
@@ -1541,8 +1560,8 @@ def _build_report():
     if frow:
         h.append(table("Files written in, last 30 days",
                        [("File", "p"), ("Written", "n"), ("Removed", "n"), ("Words now", "n"), ("Last edited", "n")],
-                       [[esc(shown(p)), num(a), num(r), num(length), dt.datetime.fromtimestamp(m).strftime("%b %-d, %H:%M")]
-                        for p, (a, r, m, length) in frow], opt=(2, 3)))
+                       [[esc(shown(p)), num(a), num(r), num(length), local_dt(m, tz).strftime("%b %-d, %H:%M")]
+                        for p, (a, r, m, length, tz) in frow], opt=(2, 3)))
     else:
         h.append('<p class="empty">Nothing in the last 30 days.</p>')
     h.append("</section>")
@@ -1556,7 +1575,7 @@ def _build_report():
         cols = [("When", "t"), ("File", "p"), ("Written", "n"), ("Removed", "n")] + ([("Note", "note")] if notes else [])
         rows = []
         for s in recent:
-            a, b = dt.datetime.fromtimestamp(s["start"]), dt.datetime.fromtimestamp(s["end"])
+            a, b = local_dt(s["start"], s.get("tz")), local_dt(s["end"], s.get("tz"))
             when = a.strftime("%b %-d, %H:%M") + ("–" + b.strftime("%H:%M") if b.strftime("%H:%M") != a.strftime("%H:%M") else "")
             row = [when, esc(shown(s["path"])), num(s["w"]), num(s["r"])]
             if notes:
